@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rat Swing</title>
+<style>
+body{margin:0;background:#2b2340;color:#fff3d6;font:18px system-ui,sans-serif;overflow:hidden}
+#info{position:fixed;left:20px;top:20px;max-width:28em;z-index:1}
+canvas{display:none}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="info"><h1>Rat Swing, version 10</h1><p>VR headset only. Press Enter VR, then push your paws against the floor or furniture and swing to move. Flick the right stick to turn.</p></div>
+<script type="module">
+import * as THREE from 'three';
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+
+const V = (x=0,y=0,z=0) => new THREE.Vector3(x,y,z);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#2b2340');
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, .05, 100);
+camera.position.set(0,1.2,0);
+const rig = new THREE.Group(); rig.add(camera); scene.add(rig);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.append(renderer.domElement, VRButton.createButton(renderer));
+scene.add(new THREE.HemisphereLight(0xfff3d6, 0x443355, 2.2));
+
+const mat = c => new THREE.MeshLambertMaterial({color:c});
+const fur = mat('#8b8791'), pink = mat('#e8a0a8'), black = mat('#181418');
+function mesh(geo, m, parent, x=0,y=0,z=0){ const o = new THREE.Mesh(geo,m); o.position.set(x,y,z); parent.add(o); return o; }
+const ball = (r,m,p,x,y,z) => mesh(new THREE.SphereGeometry(r,14,10),m,p,x,y,z);
+
+// Giant kitchen: every block is solid and climbable
+const boxes = [];
+function block(x,y,z,w,h,d,c){ mesh(new THREE.BoxGeometry(w,h,d),mat(c),scene,x,y,z);
+  boxes.push(new THREE.Box3(V(x-w/2,y-h/2,z-d/2), V(x+w/2,y+h/2,z+d/2))); }
+block(0,-.5,0, 24,1,24, '#a5673f');
+block(0,2,-12, 24,4,.5, '#5e8c87'); block(0,2,12, 24,4,.5, '#5e8c87');
+block(-12,2,0, .5,4,24, '#5e8c87'); block(12,2,0, .5,4,24, '#5e8c87');
+block(0,.25,-3, 1.4,.5,1, '#d9b26f');
+block(.3,.5,-4.4, 1.6,1,1.2, '#c96f4a');
+block(.6,.8,-6.2, 3,1.6,1.8, '#7a5236');
+block(-4,.6,-2, 1,1.2,1, '#e6c14f');   // cheese crate
+block(4,1,0, 1,2,5, '#d8d3c4');
+
+// Paws and arms
+const paws = [0,1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i); rig.add(grip);
+  const paw = new THREE.Group(); scene.add(paw);
+  ball(.055,pink,paw).scale.set(1,.6,1.1);
+  for (let f=-1.5; f<=1.5; f++){
+    const toe = mesh(new THREE.CapsuleGeometry(.012,.055),pink,paw,f*.027,0,-.075);
+    toe.rotation.x = Math.PI/2; toe.rotation.z = f*.2;
+  }
+  const arm = mesh(new THREE.CylinderGeometry(.04,.075,1,10),fur,scene);
+  return {grip, paw, arm, anchor:null, normal:V()};
+});
+
+// Rat body, plus a snout and whiskers you can see below your eyes
+const body = new THREE.Group(); scene.add(body);
+ball(.2,fur,body,0,-.45,.08).scale.set(1,1.25,1);
+ball(.13,mat('#c9c2c4'),body,0,-.46,-.05);
+const tail = new THREE.CatmullRomCurve3([V(0,-.62,.2),V(.1,-.85,.45),V(-.15,-.95,.75),V(.1,-.9,1.1)]);
+mesh(new THREE.TubeGeometry(tail,30,.025,8),pink,body);
+const snout = new THREE.Group(); camera.add(snout);
+mesh(new THREE.ConeGeometry(.035,.11,12),fur,snout,0,-.1,-.17).rotation.x = -Math.PI/2;
+ball(.016,pink,snout,0,-.1,-.228);
+for (const s of [-1,1]) for (const k of [-1,0,1]){
+  const w = mesh(new THREE.CylinderGeometry(.0008,.0008,.12),black,snout,s*.07,-.1+k*.012,-.2);
+  w.rotation.z = Math.PI/2 + s*k*.18;
+}
+
+const PAW = .06, HEAD = .16;
+const vel = V(), head = V(), tmp = V();
+const lastPaw = [V(),V()];
+let turned = false;
+
+// Push a sphere out of all blocks; returns the surface normal if it touched
+function pushOut(p, r){
+  let normal = null;
+  for (const b of boxes){
+    const c = b.clampPoint(p, V());
+    const d = p.distanceTo(c);
+    if (d >= r) continue;
+    let n;
+    if (d > 1e-6) { n = p.clone().sub(c).divideScalar(d); p.copy(c).addScaledVector(n,r); }
+    else {
+      const faces = ['x','y','z'].flatMap(a => [[a,-1,p[a]-b.min[a]], [a,1,b.max[a]-p[a]]]);
+      const [a,s,depth] = faces.sort((u,v)=>u[2]-v[2])[0];
+      n = V(); n[a] = s; p[a] += s*(depth+r);
+    }
+    normal = n;
+  }
+  return normal;
+}
+
+const handPos = h => h.grip.getWorldPosition(V());
+const SPEED = 1.5;        // how far your body travels per paw push
+const MAX_SPEED = 9;      // top launch speed
+const GRAVITY = 14;
+const DRAG = .25;         // air slowdown per second
+let touching = false;
+
+// A paw on a surface stays planted while you push, so pulling it back moves you
+// forward. It lets go the instant you lift it.
+const history = [];
+function move(dt){
+  const start = rig.position.clone();
+  const total = V(); let holding = 0;
+  for (const h of paws){
+    const p = handPos(h);
+    if (h.anchor && (p.clone().sub(h.anchor).dot(h.normal) > .02 || p.distanceTo(h.anchor) > .8)) h.anchor = null;
+    if (!h.anchor){
+      const q = p.clone(), n = pushOut(q, PAW);
+      if (n && n.y > .5){ h.anchor = q; h.normal.copy(n); } // only tops can be gripped
+      else if (n){
+        // Walls never hold you: punching one only bounces you away
+        const want = Math.min(q.distanceTo(p)*1.5/dt, MAX_SPEED);
+        const have = vel.dot(n);
+        if (want > have) vel.addScaledVector(n, want - have);
+      }
+    }
+    if (h.anchor){
+      const d = h.anchor.clone().sub(p);
+      const dn = d.dot(h.normal);
+      const side = d.addScaledVector(h.normal, -dn);
+      h.anchor.addScaledVector(side, SPEED - 1);
+      // The floor can push you away but can never pull you back down
+      const move = side.multiplyScalar(SPEED).addScaledVector(h.normal, Math.max(dn, 0));
+      total.add(move); holding++;
+    }
+  }
+  if (holding){
+    rig.position.addScaledVector(total, 1/holding);
+    vel.set(0,0,0);
+  } else {
+    vel.y -= GRAVITY*dt;
+    vel.multiplyScalar(1 - DRAG*dt);
+    rig.position.addScaledVector(vel, dt);
+  }
+  // Keep head and belly out of furniture
+  rig.updateMatrixWorld(true);
+  for (const [drop,r] of [[0,HEAD],[.45,.2]]){
+    camera.getWorldPosition(tmp); tmp.y -= drop;
+    const q = tmp.clone(), n = pushOut(q,r);
+    if (n){
+      rig.position.add(q.sub(tmp)); rig.updateMatrixWorld(true);
+      const into = vel.dot(n); if (into < 0) vel.addScaledVector(n,-into);
+      if (n.y > .7){ vel.x *= .85; vel.z *= .85; }
+    }
+  }
+  // Letting go carries on the speed of your push
+  if (holding){
+    history.push(rig.position.clone().sub(start).divideScalar(dt));
+    if (history.length > 6) history.shift();
+  } else if (history.length){
+    const fling = history.reduce((a,v)=>a.add(v), V()).divideScalar(history.length);
+    if (fling.length() > .3) vel.copy(fling.multiplyScalar(1.3).clampLength(0,MAX_SPEED));
+    history.length = 0;
+  }
+}
+
+function turn(){
+  let x = 0;
+  for (const s of renderer.xr.getSession().inputSources)
+    if (s.handedness === 'right' && s.gamepad) x = s.gamepad.axes[2] || 0;
+  if (Math.abs(x) < .3) turned = false;
+  if (turned || Math.abs(x) < .7) return;
+  turned = true;
+  const a = -Math.sign(x)*Math.PI/4, up = V(0,1,0);
+  camera.getWorldPosition(head);
+  rig.position.sub(head).applyAxisAngle(up,a).add(head);
+  rig.rotateOnWorldAxis(up,a);
+  paws.forEach(p => p.anchor = null);
+  vel.applyAxisAngle(up,a);
+}
+
+function draw(){
+  camera.getWorldPosition(head);
+  const look = camera.getWorldDirection(V());
+  const yaw = Math.atan2(-look.x,-look.z);
+  body.position.copy(head); body.rotation.y = yaw;
+  paws.forEach((h,i) => {
+    const p = handPos(h);
+    h.paw.position.copy(p); h.grip.getWorldQuaternion(h.paw.quaternion);
+    const shoulder = V(i ? .17 : -.17, -.32, .03).applyAxisAngle(V(0,1,0),yaw).add(head);
+    const span = p.clone().sub(shoulder), len = span.length();
+    h.arm.position.copy(shoulder).addScaledVector(span,.5);
+    h.arm.scale.y = len;
+    h.arm.quaternion.setFromUnitVectors(V(0,1,0), span.divideScalar(len || 1));
+  });
+}
+
+// ---- In-game computer: room codes and fur color ----
+const COLORS = ['#8b8791','#f2efe6','#5a3b28','#d9772f','#3f7fd1','#3fa45b','#c23b5a','#222026'];
+let colorIndex = 0, typed = '', room = '', status = 'Type a code, press JOIN';
+const pc = new THREE.Group(); pc.position.set(-1.1,0,-1.1); pc.rotation.y = Math.PI/4; scene.add(pc);
+mesh(new THREE.BoxGeometry(.8,1.05,.06), mat('#d9d2bd'), pc, 0,.6,-.05);
+
+function label(text,w,h,bg,fg){
+  const c = document.createElement('canvas'); c.width = 512; c.height = Math.round(512*h/w);
+  const g = c.getContext('2d'), tex = new THREE.CanvasTexture(c);
+  const plane = new THREE.Mesh(new THREE.PlaneGeometry(w,h), new THREE.MeshBasicMaterial({map:tex}));
+  plane.userData.set = lines => {
+    g.fillStyle = bg; g.fillRect(0,0,c.width,c.height); g.fillStyle = fg;
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    const rows = [].concat(lines), step = c.height/rows.length;
+    g.font = `bold ${Math.min(step*.6, c.width/Math.max(...rows.map(r=>r.length),2)*1.5)}px monospace`;
+    rows.forEach((r,i) => g.fillText(r, c.width/2, step*(i+.5)));
+    tex.needsUpdate = true;
+  };
+  plane.userData.set(text); return plane;
+}
+const screen = label('',.72,.24,'#102a1c','#7dffa8'); screen.position.set(0,.98,0); pc.add(screen);
+const refresh = () => { screen.userData.set([`CODE: ${typed || '____'}`, room ? `ROOM ${room}: ${conns.size+1} rat(s)` : 'NOT IN A ROOM', status]); drawBoard(); };
+
+const keys = [];
+function key(x,y,w,face,action){ face.position.set(x,y,.02); pc.add(face); keys.push({face, action}); }
+['1','2','3','4','5','6','7','8','9','DEL','0','JOIN'].forEach((t,i) =>
+  key((i%3-1)*.15, .78-Math.floor(i/3)*.13, .12, label(t,.12,.1,'#2b2340','#fff3d6'), () => {
+    if (t === 'DEL') typed = typed.slice(0,-1);
+    else if (t === 'JOIN') { if (typed) join(typed); else { leave(); status = 'Left the room'; } }
+    else if (typed.length < 4) typed += t;
+  }));
+COLORS.forEach((c,i) => {
+  const face = new THREE.Mesh(new THREE.PlaneGeometry(.075,.09), new THREE.MeshBasicMaterial({color:c}));
+  key((i-3.5)*.092, .2, .075, face, () => { colorIndex = i; fur.color.set(c); });
+});
+
+const touchingKey = [null,null];
+function usePC(){
+  paws.forEach((h,i) => {
+    const p = handPos(h);
+    const hit = keys.find(k => {
+      if (!k.face.visible) return false;
+      const q = k.face.worldToLocal(p.clone()), size = k.face.geometry.parameters;
+      return Math.abs(q.x) < size.width/2+.01 && Math.abs(q.y) < size.height/2 && Math.abs(q.z) < .06;
+    }) || null;
+    if (hit && hit !== touchingKey[i]){ hit.action(); refresh(); }
+    touchingKey[i] = hit;
+  });
+}
+
+// ---- Multiplayer: up to 8 rats per code, connected directly with PeerJS ----
+const conns = new Map(), rats = new Map();
+let peer = null, attempt = 0, sendTimer = 0;
+function drop(id){
+  conns.delete(id);
+  const a = audios.get(id); if (a){ a.srcObject = null; audios.delete(id); }
+  const r = rats.get(id); if (r){ scene.remove(r.group); rats.delete(id); }
+  refresh();
+}
+function leave(){
+  attempt++; if (peer) peer.destroy(); peer = null; room = '';
+  [...new Set([...conns.keys(), ...rats.keys()])].forEach(drop);
+}
+function wire(c){
+  c.on('open', () => { conns.set(c.peer,c); refresh(); });
+  c.on('data', d => show(c.peer,d));
+  c.on('close', () => drop(c.peer));
+}
+function join(code, slot=0){
+  if (slot === 0) leave();
+  if (!window.Peer){ status = 'Online did not load'; return refresh(); }
+  if (slot > 7){ status = 'Room is full'; return refresh(); }
+  const mine = attempt, prefix = `ratswing-${code}-`;
+  const me = new Peer(prefix+slot); peer = me; status = 'Connecting...'; refresh();
+  me.on('open', () => {
+    if (mine !== attempt) return;
+    room = code; status = 'Connected'; refresh();
+    mySlot = slot; refresh();
+    for (let i=0;i<8;i++) if (i !== slot){
+      const c = me.connect(prefix+i); wire(c);
+      c.on('open', () => hear(me.call(c.peer, outgoing()))); // newcomer calls everyone already there
+    }
+  });
+  me.on('connection', wire);
+  me.on('call', call => { call.answer(outgoing()); hear(call); });
+  me.on('error', e => {
+    if (mine !== attempt) return;
+    if (e.type === 'unavailable-id'){ me.destroy(); join(code, slot+1); }
+    else if (e.type !== 'peer-unavailable'){ status = 'Error: '+e.type; refresh(); }
+  });
+}
+function show(id,d){
+  if (!d || ![d.h,d.a,d.b].every(v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite))) return;
+  let r = rats.get(id);
+  if (!r){
+    const group = new THREE.Group(), coat = mat('#888'), head = new THREE.Group(); scene.add(group); group.add(head);
+    ball(.14,coat,head,0,0,0);
+    for (const s of [-1,1]) ball(.06,pink,head,s*.11,.12,.02);
+    mesh(new THREE.ConeGeometry(.06,.16,12),coat,head,0,-.02,-.18).rotation.x = -Math.PI/2;
+    for (const s of [-1,1]) ball(.022,black,head,s*.06,.04,-.125);
+    const body = ball(.19,coat,group,0,0,0);
+    const hands = [ball(.065,pink,group,0,0,0), ball(.065,pink,group,0,0,0)];
+    r = {group, coat, head, body, hands}; rats.set(id,r);
+  }
+  r.coat.color.set(COLORS[d.c] || COLORS[0]);
+  r.head.position.fromArray(d.h); r.head.rotation.y = +d.y || 0;
+  r.body.position.fromArray(d.h).y -= .33;
+  r.hands[0].position.fromArray(d.a); r.hands[1].position.fromArray(d.b);
+}
+function send(dt){
+  sendTimer += dt; if (sendTimer < .05 || !conns.size) return; sendTimer = 0;
+  const h = camera.getWorldPosition(V()), l = camera.getWorldDirection(V());
+  const d = {c:colorIndex, y:Math.atan2(-l.x,-l.z), h:h.toArray(), a:handPos(paws[0]).toArray(), b:handPos(paws[1]).toArray()};
+  for (const c of conns.values()) if (c.open) c.send(d);
+}
+// ---- Voice chat and lobby board ----
+let mic = null, micOn = true, mySlot = 0;
+const audios = new Map(), muted = new Set();
+navigator.mediaDevices?.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true}})
+  .then(s => { mic = s; refresh(); }).catch(() => refresh());
+function outgoing(){ // your mic, or silence if the mic is blocked
+  return mic || (outgoing.silent ||= new AudioContext().createMediaStreamDestination().stream);
+}
+function hear(call){
+  call.on('stream', stream => {
+    const a = audios.get(call.peer) || new Audio();
+    a.srcObject = stream; a.muted = muted.has(call.peer);
+    a.play().catch(() => { status = 'Voice blocked: rejoin'; refresh(); });
+    audios.set(call.peer, a);
+  });
+}
+const board = new THREE.Group(); board.position.set(1.1,0,-1.1); board.rotation.y = -Math.PI/4; scene.add(board);
+mesh(new THREE.BoxGeometry(.66,1.05,.06), mat('#d9d2bd'), board, 0,.6,-.05);
+const title = label('',.6,.16,'#102a1c','#7dffa8'); title.position.set(0,1.02,0); board.add(title);
+const rows = [...Array(7)].map((_,i) => {
+  const face = label('',.56,.08,'#2b2340','#fff3d6'); face.position.set(0,.86-i*.095,.02); board.add(face);
+  const row = {face, id:null};
+  keys.push({face, action: () => {
+    if (!row.id) return;
+    muted.has(row.id) ? muted.delete(row.id) : muted.add(row.id);
+    const a = audios.get(row.id); if (a) a.muted = muted.has(row.id);
+  }});
+  return row;
+});
+const micKey = label('',.56,.08,'#5a2b38','#fff3d6'); micKey.position.set(0,.16,.02); board.add(micKey);
+keys.push({face:micKey, action: () => { micOn = !micOn; mic?.getAudioTracks().forEach(t => t.enabled = micOn); }});
+function drawBoard(){
+  const ids = [...conns.keys()].sort();
+  title.userData.set([room ? `LOBBY: ${ids.length+1}/8` : 'LOBBY: not joined', room ? `You are RAT ${mySlot+1}` : '']);
+  rows.forEach((row,i) => {
+    row.id = ids[i] || null; row.face.visible = !!row.id;
+    if (row.id) row.face.userData.set(`RAT ${+row.id.split('-').pop()+1}  ${muted.has(row.id) ? '[MUTED]' : '[tap to mute]'}`);
+  });
+  micKey.userData.set(!mic ? 'NO MIC ACCESS' : micOn ? 'MY MIC: ON' : 'MY MIC: OFF');
+}
+
+refresh();
+
+renderer.xr.addEventListener('sessionstart', () => { rig.position.set(0,0,0); vel.set(0,0,0); });
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 1/30);
+  if (!renderer.xr.isPresenting) return; // draw nothing outside VR
+  if (dt > 0){
+    rig.updateMatrixWorld(true);
+    turn(); rig.updateMatrixWorld(true);
+    move(dt); rig.updateMatrixWorld(true);
+    if (rig.position.y < -5){ rig.position.set(0,0,0); vel.set(0,0,0); }
+    draw(); usePC(); send(dt);
+  }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
